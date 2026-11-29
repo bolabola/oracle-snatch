@@ -1,4 +1,7 @@
 config.env
 snatched.json
+snatched.json.*
 *.log
+*.pem
+.venv/
 __pycache__/

@@ -1,18 +1,22 @@
 [Unit]
-Description=oracle-snatch - grab a free OCI A1.Flex instance
+Description=Request OCI A1.Flex capacity and notify Bark
 After=network-online.target
 Wants=network-online.target
 
 [Service]
-# Note: output is appended to snatch.log below and grows unbounded —
-# rotate it (e.g. with logrotate) if you run this for weeks.
 Type=simple
+User=oracle-snatch
+Group=oracle-snatch
 WorkingDirectory=/opt/oracle-snatch
-ExecStart=/usr/bin/python3 /opt/oracle-snatch/snatch.py
-Restart=on-failure
-RestartSec=30
-StandardOutput=append:/opt/oracle-snatch/snatch.log
-StandardError=append:/opt/oracle-snatch/snatch.log
+ExecStart=/opt/oracle-snatch/.venv/bin/python /opt/oracle-snatch/snatch.py --config /etc/oracle-snatch/config.env
+StateDirectory=oracle-snatch
+StateDirectoryMode=0700
+Environment=STATE_FILE=/var/lib/oracle-snatch/snatched.json
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
 
 [Install]
 WantedBy=multi-user.target
