@@ -10,22 +10,32 @@ import os
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import oci
 from oci.exceptions import ServiceError
+from oci.usage_api import models as usage_models
 
 SHAPE = "VM.Standard.A1.Flex"
 LAUNCH_TAG = "oracle-snatch-request"
 ROOT_DIR = Path(__file__).resolve().parent
 ALLOWANCES = {"free": (2, 12), "payg": (4, 24)}
+MONTHLY_ALLOWANCES = {"free": (1500, 9000), "payg": (3000, 18000)}
 TERMINAL_STATES = {"TERMINATING", "TERMINATED"}
 A1_LIMITS = (("compute", "standard-a1-core-count"), ("compute", "standard-a1-memory-count"))
+A1_METER_SKUS = ("B93297", "B93298")
+TRANSIENT_HTTP_STATUS = {408, 429, 500, 502, 503, 504}
+OCI_READ_BACKOFF = (15, 30, 60)
+BARK_BACKOFF = (5, 15, 30)
+BARK_UNDELIVERED = 2
+OCI_READ_UNAVAILABLE = 75
 
 
 def log(message):
@@ -109,6 +119,101 @@ def check_allowance(cfg, count, used):
                              f"{current:g} allocated + {count * increment:g} requested, cap {cap:g}.")
 
 
+class OCIReadUnavailable(RuntimeError):
+    pass
+
+
+def read_oci(cfg, operation, *args, **kwargs):
+    """Retry read-only operations. Launch requests use a separate recovery path."""
+    for delay in (*OCI_READ_BACKOFF, None):
+        try:
+            return operation(*args, **kwargs, retry_strategy=oci.retry.NoneRetryStrategy())
+        except (ServiceError, oci.exceptions.RequestException) as error:
+            status = error.status if isinstance(error, ServiceError) else None
+            if status is not None and status not in TRANSIENT_HTTP_STATUS:
+                raise
+            reason = status or "connection error"
+            if delay is None:
+                raise OCIReadUnavailable(f"{operation.__name__} still failed ({reason}).") from None
+            if status == 429:
+                delay = max(delay, cfg["rate_limit_sleep"])
+            log(f"OCI read {operation.__name__} failed ({reason}). Retrying in {delay}s.")
+            time.sleep(delay)
+
+
+def oci_pages(cfg, operation, *args):
+    page = None
+    while True:
+        options = {"page": page} if page else {}
+        response = read_oci(cfg, operation, *args, **options)
+        yield response.data
+        page = response.headers.get("opc-next-page")
+        if not page:
+            return
+
+
+@dataclass(frozen=True)
+class MeteredA1Usage:
+    older: tuple[float, float]
+    recent: tuple[float, float]
+    recent_hours: float
+    remaining_hours: float
+
+
+def read_metered_month(cfg, oci_cfg, report_hour):
+    month_start = report_hour.replace(day=1, hour=0)
+    month_end = (month_start + timedelta(days=32)).replace(day=1)
+    today = report_hour.replace(hour=0)
+    # Cost Analysis data can arrive up to 48 hours late. Round the buffer
+    # down to a UTC day boundary so it does not split a daily usage row.
+    recent_start = max(month_start, (report_hour - timedelta(hours=48)).replace(hour=0))
+    older = [0.0, 0.0]
+    recent = [0.0, 0.0]
+    client = oci.usage_api.UsageapiClient(oci_cfg)
+    sku_filter = usage_models.Filter(
+        operator="OR",
+        dimensions=[usage_models.Dimension(key="skuPartNumber", value=sku) for sku in A1_METER_SKUS],
+    )
+    for start, end, granularity in ((month_start, today, "DAILY"), (today, report_hour, "HOURLY")):
+        if start == end:
+            continue
+        query = usage_models.RequestSummarizedUsagesDetails(
+            tenant_id=oci_cfg["tenancy"], time_usage_started=start, time_usage_ended=end,
+            granularity=granularity, query_type="USAGE", group_by=["skuPartNumber", "unit"],
+            is_aggregate_by_time=False, filter=sku_filter,
+        )
+        for data in oci_pages(cfg, client.request_summarized_usages, query):
+            if data.items is None:
+                raise ValueError("OCI did not return a usable A1 billing report.")
+            for row in data.items:
+                amount = row.computed_quantity
+                if (row.sku_part_number not in A1_METER_SKUS or row.time_usage_ended is None
+                        or amount is None or not math.isfinite(amount)):
+                    raise ValueError("OCI returned an incomplete A1 billing row.")
+                bucket = older if row.time_usage_ended <= recent_start else recent
+                bucket[A1_METER_SKUS.index(row.sku_part_number)] += max(0, amount)
+    return MeteredA1Usage(
+        tuple(older), tuple(recent), (report_hour - recent_start).total_seconds() / 3600,
+        (month_end - report_hour).total_seconds() / 3600,
+    )
+
+
+def check_monthly_allowance(cfg, count, used, metered):
+    caps = MONTHLY_ALLOWANCES[cfg["plan"]]
+    requested = (cfg["ocpus"], cfg["memory_gb"])
+    projected = []
+    for index, unit in enumerate(("OCPU-hours", "GB-hours")):
+        current = used[index]
+        recent = max(metered.recent[index], current * metered.recent_hours)
+        remaining = (current + count * requested[index]) * metered.remaining_hours
+        estimate = metered.older[index] + recent + remaining
+        if estimate > caps[index]:
+            raise ValueError(f"Projected monthly A1 usage exceeds the {cfg['plan']} allowance: "
+                             f"{estimate:g} {unit}, cap {caps[index]:g}. No launch requested.")
+        projected.append(estimate)
+    return projected
+
+
 def read_ssh_public_keys(path):
     valid_types = {
         b"ssh-rsa", b"ssh-ed25519", b"ecdsa-sha2-nistp256", b"ecdsa-sha2-nistp384",
@@ -162,16 +267,30 @@ def deliver_bark(cfg, state):
             headers={"Content-Type": "application/json; charset=utf-8"},
             method="POST",
         )
-        try:
-            with urllib.request.build_opener(NoBarkRedirect()).open(request, timeout=15) as response:
-                accepted = json.loads(response.read(8192)).get("code") == 200
-        except (OSError, ValueError, AttributeError):
-            accepted = False
-        if not accepted:
-            log("Bark notification failed. Run again to retry the saved notification.")
-            continue
-        result["bark_pending"] = False
-        save_state(cfg["state_file"], state)
+        for delay in (*BARK_BACKOFF, None):
+            try:
+                opener = urllib.request.build_opener(NoBarkRedirect())
+                with opener.open(request, timeout=15) as response:
+                    code = json.loads(response.read(8192)).get("code")
+            except urllib.error.HTTPError as error:
+                code = error.code
+                error.close()
+            except (OSError, ValueError, AttributeError):
+                code = None
+            if code == 200:
+                result["bark_pending"] = False
+                save_state(cfg["state_file"], state)
+                break
+            if delay is None or (isinstance(code, int) and 300 <= code < 500
+                                 and code not in TRANSIENT_HTTP_STATUS):
+                log("Bark notification remains pending. Check Bark settings and rerun to deliver it.")
+                break
+            log(f"Bark delivery failed. Retrying in {delay}s.")
+            time.sleep(delay)
+
+
+def delivery_exit_code(state):
+    return BARK_UNDELIVERED if any(item.get("bark_pending") for item in state["instances"]) else 0
 
 
 @contextmanager
@@ -260,10 +379,9 @@ def reconcile_instances(compute, cfg, state, dry_run):
     names = {instance_name(cfg, index) for index in range(cfg["target_count"])}
     if pending:
         names.add(pending["name"])
-    instances = oci.pagination.list_call_get_all_results(
-        compute.list_instances, cfg["compartment_id"],
-    ).data
-    active = [item for item in instances if item.lifecycle_state not in TERMINAL_STATES]
+    pages = oci_pages(cfg, compute.list_instances, cfg["compartment_id"])
+    active = [item for page in pages for item in page
+              if item.lifecycle_state not in TERMINAL_STATES]
     if pending:
         matches = [item for item in active
                    if item.shape == SHAPE and item.display_name == pending["name"]
@@ -283,11 +401,12 @@ def reconcile_instances(compute, cfg, state, dry_run):
                              f"{instance.id}. Review it before using a different display name.")
 
 
-def resolve_image(compute, compartment_id, image_id):
+def resolve_image(compute, cfg):
+    image_id = cfg["image_id"]
     if image_id:
-        return compute.get_image(image_id).data
-    images = compute.list_images(
-        compartment_id, operating_system="Canonical Ubuntu", shape=SHAPE,
+        return read_oci(cfg, compute.get_image, image_id).data
+    images = read_oci(
+        cfg, compute.list_images, cfg["compartment_id"], operating_system="Canonical Ubuntu", shape=SHAPE,
         sort_by="TIMECREATED", sort_order="DESC",
     ).data
     if not images:
@@ -295,7 +414,7 @@ def resolve_image(compute, compartment_id, image_id):
     return images[0]
 
 
-def read_allocations(oci_cfg, subscriptions, home_ads):
+def read_allocations(cfg, oci_cfg, subscriptions, home_ads):
     """Read current tenancy-wide A1 allocations and home-region block storage."""
     used = [0, 0, 0]
     for subscription in subscriptions:
@@ -307,14 +426,16 @@ def read_allocations(oci_cfg, subscriptions, home_ads):
             ads = home_ads
             resources = A1_LIMITS + (("block-storage", "total-storage-gb"),)
         else:
-            ads = oci.identity.IdentityClient(regional_config).list_availability_domains(
-                oci_cfg["tenancy"],
+            identity = oci.identity.IdentityClient(regional_config)
+            ads = read_oci(
+                cfg, identity.list_availability_domains, oci_cfg["tenancy"],
             ).data
             resources = A1_LIMITS
         for ad in ads:
             for index, (service, limit) in enumerate(resources):
-                availability = client.get_resource_availability(
-                    service, limit, oci_cfg["tenancy"], availability_domain=ad.name,
+                availability = read_oci(
+                    cfg, client.get_resource_availability, service, limit, oci_cfg["tenancy"],
+                    availability_domain=ad.name,
                 ).data
                 amount = availability.fractional_usage
                 if amount is None:
@@ -379,24 +500,32 @@ def launch_instance(compute, cfg, state, ad_name, image_id, ssh_key_text):
 def run(compute, cfg, state, oci_cfg, subscriptions, ads, ssh_key_text, *, dry_run, launch_ads):
     state["target_count"] = cfg["target_count"]
     image = None
+    checked_hour = None
+    metered = None
     while True:
         reconcile_instances(compute, cfg, state, dry_run)
         remaining = cfg["target_count"] - len(state["instances"]) - bool(state["pending"])
-        if not dry_run:
+        if not dry_run and image is None:
             deliver_bark(cfg, state)
         if remaining <= 0:
             log("Target already reached. No additional instances requested.")
-            return
-        used = read_allocations(oci_cfg, subscriptions, ads)
+            return 0 if dry_run else delivery_exit_code(state)
+        used = read_allocations(cfg, oci_cfg, subscriptions, ads)
         check_allowance(cfg, remaining, used)
+        report_hour = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+        if checked_hour != report_hour:
+            metered = read_metered_month(cfg, oci_cfg, report_hour)
+            checked_hour = report_hour
+        projected = check_monthly_allowance(cfg, remaining, used, metered)
         if image is None:
-            image = resolve_image(compute, cfg["compartment_id"], cfg["image_id"])
+            image = resolve_image(compute, cfg)
             log(f"Target: {cfg['target_count']} × {SHAPE} {cfg['ocpus']:g} OCPU / "
                 f"{cfg['memory_gb']:g} GB, {cfg['boot_volume_gb']} GB boot, image {image.display_name}.")
         if dry_run:
             log(f"Dry run OK. Current allocation: {used[0]:g} OCPU, {used[1]:g} GB RAM, "
-                f"{used[2]:g} GB block storage. No instance requested.")
-            return
+                f"{used[2]:g} GB block storage. Projected monthly A1 usage: "
+                f"{projected[0]:g} OCPU-hours, {projected[1]:g} GB-hours. No instance requested.")
+            return 0
         delay = cfg["interval"]
         for ad in launch_ads:
             result = launch_instance(compute, cfg, state, ad.name, image.id, ssh_key_text)
@@ -409,7 +538,7 @@ def run(compute, cfg, state, oci_cfg, subscriptions, ads, ssh_key_text, *, dry_r
         else:
             log("No capacity in the available domains.")
         if len(state["instances"]) >= cfg["target_count"]:
-            return
+            return delivery_exit_code(state)
         time.sleep(delay)
 
 
@@ -426,16 +555,16 @@ def main():
         oci_cfg = oci.config.from_file(str(cfg["oci_config_file"]), cfg["oci_profile"])
         oci.config.validate_config(oci_cfg)
         identity = oci.identity.IdentityClient(oci_cfg)
-        subscriptions = identity.list_region_subscriptions(oci_cfg["tenancy"]).data
+        subscriptions = read_oci(cfg, identity.list_region_subscriptions, oci_cfg["tenancy"]).data
         region = oci.regions.REGIONS_SHORT_NAMES.get(oci_cfg["region"], oci_cfg["region"])
         if not any(item.is_home_region and item.status == "READY" and item.region_name == region
                    for item in subscriptions):
             raise ValueError("Use the OCI home region in the selected profile.")
-        ads = identity.list_availability_domains(oci_cfg["tenancy"]).data
+        ads = read_oci(cfg, identity.list_availability_domains, oci_cfg["tenancy"]).data
         if not ads:
             raise ValueError("OCI returned no availability domains.")
         network = oci.core.VirtualNetworkClient(oci_cfg)
-        subnet = network.get_subnet(cfg["subnet_id"]).data
+        subnet = read_oci(cfg, network.get_subnet, cfg["subnet_id"]).data
         if subnet.prohibit_public_ip_on_vnic:
             raise ValueError("SUBNET_ID must allow public IPv4 addresses.")
         if subnet.availability_domain:
@@ -451,12 +580,15 @@ def main():
             log("Bark is disabled. Set BARK_DEVICE_KEY to receive creation notifications.")
         with lock_state(cfg["state_file"]):
             state = load_state(cfg["state_file"], job)
-            run(compute, cfg, state, oci_cfg, subscriptions, ads, ssh_key_text,
-                dry_run=args.dry_run, launch_ads=launch_ads)
+            return run(compute, cfg, state, oci_cfg, subscriptions, ads, ssh_key_text,
+                       dry_run=args.dry_run, launch_ads=launch_ads)
     except ServiceError as error:
         log(f"OCI request failed: {error.status} {error.code} (request ID: {error.request_id}). "
             "Check IAM permissions and OCI state before retrying.")
         return 1
+    except OCIReadUnavailable as error:
+        log(f"OCI preflight unavailable after retries: {error}")
+        return OCI_READ_UNAVAILABLE
     except oci.exceptions.RequestException:
         log("OCI connection failed. Any pending launch was retained for reconciliation.")
         return 1
@@ -464,7 +596,6 @@ def main():
             oci.exceptions.ProfileNotFound, oci.exceptions.InvalidConfig) as error:
         log(f"Stopped: {error}")
         return 1
-    return 0
 
 
 if __name__ == "__main__":

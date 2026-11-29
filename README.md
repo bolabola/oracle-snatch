@@ -19,11 +19,11 @@
 - 只用甲骨文官方 API（Python 的 `oci` SDK），不搞控制台自动化、不模拟浏览器。
 - 轮询你所在区域的每一个可用域（AD），每轮每个 AD 尝试一次。东京只有一个 AD，多 AD 的区域中签率会好一些。
 - 「没货」就当「还没到时候」：歇一会儿，下一个 AD，下一轮。
-- 遇到 429 限流就长退避（默认 300 秒）。硬顶着 429 往前冲，只会让限流赖着不走。
+- OCI 的读取检查和创建请求遇到 429 时默认等待 300 秒。读取检查遇到暂时的网络或服务故障也会有限重试。
 - 检查实例配额和当前分配量。OCI 拒绝配额不足的请求时，脚本会停止。
 - OCI 接受创建请求后，立即把实例 OCID 写进 `snatched.json`，并尝试发送 Bark。通知可能显示 `PROVISIONING`，此时可以在控制台查看进度和公网 IP。
 - 设置 `BARK_DEVICE_KEY` 启用通知。IPv6 子网仍可通过 `ASSIGN_IPV6_IP` 分配 IPv6 地址。
-- `--dry-run` 检查配置、镜像和当前分配量，不创建实例。
+- `--dry-run` 会检查配置、镜像、当前分配量和预计的本月 A1 用量。
 
 它不做的事：不帮你注册账号、不建 VCN、不生成 API 密钥，更变不出不存在的货。它只是替你不知疲倦地问。
 
@@ -48,7 +48,7 @@ python3 snatch.py
 
 ## 长期运行与安全设置
 
-使用 CPython 3.11 到 3.14。手动运行时保留同一个状态文件，并只运行一份脚本。若日志提示创建结果不明，先看 OCI Audit 和 Instances。确认原请求未创建实例后，备份原状态文件，并使用新的 `STATE_FILE` 或在保留已有实例记录的前提下把 `pending` 设为 `null`。如果已有实例，保留状态再重跑，脚本会按标签核对。Bark 发送失败后，重跑会尝试发送保存的通知。
+使用 CPython 3.11 到 3.14。手动运行时保留同一个状态文件，并只运行一份脚本。若日志提示创建结果不明，先看 OCI Audit 和 Instances。确认原请求未创建实例后，备份原状态文件，并使用新的 `STATE_FILE` 或在保留已有实例记录的前提下把 `pending` 设为 `null`。如果已有实例，保留状态再重跑，脚本会按标签核对。Bark 遇到临时错误最多再试三次，分别等待 5、15、30 秒。如果仍然失败，保留通知并返回退出码 `2`。OCI 读取重试耗尽会返回 `75`。systemd 示例会在这两种情况下等待 120 秒后重启，并限制两小时内最多启动四次。已记录的实例会继续计入目标。
 
 systemd 示例使用专用 Linux 用户 `oracle-snatch` 和 journald。把代码和虚拟环境放在 `/opt/oracle-snatch`，由管理员持有。先创建专用系统用户，在 `/etc/oracle-snatch` 中放置配置、公钥和 OCI 签名密钥。配置与密钥可用 `root:oracle-snatch` 和 `0640`，目录可用 `0750`。在 `config.env` 和 OCI 配置的 `key_file` 中填写绝对路径。
 
@@ -62,8 +62,8 @@ sudo journalctl -u oracle-snatch -f
 ## 踩过的坑
 
 - `A1_PLAN=payg` 对应 4 OCPU / 24 GB，`A1_PLAN=free` 对应 2 OCPU / 12 GB。多台实例共享额度。已有配置在 PAYG 账户上继续使用 4C24G 时，需要补上 `A1_PLAN=payg`。
-- 脚本按所选方案检查 OCI 报告的当前 A1 分配量，以及主区域的启动盘和数据盘总量。检查涵盖本次创建目标。请在 OCI Cost Analysis 查当月已产生的用量，并用 compartment 配额限制资源。预算告警只负责提醒。
-- 为脚本创建专用的低权限 OCI API 用户。实例创建及其所需网络、镜像和卷权限限制在目标 compartment 与所需资源，另给用户组 `Allow group OracleSnatch to read resource-availability in tenancy` 以便查询账户级分配量。
+- 脚本检查当前 A1 和存储分配量，读取本月已计量的 A1 用量，并按现有和计划实例持续运行到月底估算用量。PAYG 的月度额度是 3,000 OCPU 小时和 18,000 GB·小时。OCI 计量可能延迟 48 小时，最近停掉或删除的实例可能尚未出现在报表中。这项检查用于降低超额风险。
+- 为脚本创建专用的低权限 OCI API 用户。实例创建及其所需网络、镜像和卷权限限制在目标 compartment 与所需资源，另给用户组 `Allow group OracleSnatch to read resource-availability in tenancy` 和 `Allow group OracleSnatch to read usage-report in tenancy`，供脚本查询账户级分配量和月度用量。[Oracle 用量 API 权限](https://docs.oracle.com/en-us/iaas/Content/Billing/Concepts/costanalysisoverview.htm)
 - 启动盘也算在 200 GB 免费块存储总量里。50 GB 对小服务器足够了，别因为「反正免费」默认拉满 200，剩下的额度留给第二台更划算。
 - 放货时间没规律，经常在半夜。循环的意义就在这：凌晨 4 点它醒着，你不用。
 - 别把重试间隔改成几秒。你不会更快抢到，只会吃 429，然后接下来一阵子什么都抢不到。

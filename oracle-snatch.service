@@ -2,6 +2,8 @@
 Description=Request OCI A1.Flex capacity and notify Bark
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=2h
+StartLimitBurst=4
 
 [Service]
 Type=simple
@@ -9,6 +11,9 @@ User=oracle-snatch
 Group=oracle-snatch
 WorkingDirectory=/opt/oracle-snatch
 ExecStart=/opt/oracle-snatch/.venv/bin/python /opt/oracle-snatch/snatch.py --config /etc/oracle-snatch/config.env
+Restart=no
+RestartForceExitStatus=2 75
+RestartSec=120
 StateDirectory=oracle-snatch
 StateDirectoryMode=0700
 Environment=STATE_FILE=/var/lib/oracle-snatch/snatched.json
